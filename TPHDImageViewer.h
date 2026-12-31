@@ -39,6 +39,7 @@ typedef NS_ENUM(NSInteger, TPHDButtonState) {
 @property (nonatomic) NSInteger pixelHeight;
 @property (nonatomic) unsigned long long fileBytes;
 @property (nonatomic) BOOL isUpgraded;        // YES when resolved URL/pixels improved on the native image
+@property (nonatomic) BOOL isHDR;             // YES when decoded image carries HDR / Gain Map headroom
 @property (nonatomic) BOOL hasAlpha;
 @property (nonatomic) BOOL fromCache;
 @property (nonatomic, strong) NSError *error;

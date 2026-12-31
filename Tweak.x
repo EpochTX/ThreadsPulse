@@ -2487,8 +2487,9 @@ static void TPLBShowHDInfo(UIView *host) {
     if (res && res.image) {
         NSString *sz = res.fileBytes > 0 ? [NSString stringWithFormat:@" · %@",
             [NSByteCountFormatter stringFromByteCount:(long long)res.fileBytes countStyle:NSByteCountFormatterCountStyleFile]] : @"";
-        [lines addObject:[NSString stringWithFormat:@"%@: %ld × %ld%@",
-                          res.isUpgraded ? TPL(@"HD") : TPL(@"Original"), (long)res.pixelWidth, (long)res.pixelHeight, sz]];
+        NSString *hdr = res.isHDR ? @" · HDR" : @"";
+        [lines addObject:[NSString stringWithFormat:@"%@%@: %ld × %ld%@",
+                          res.isUpgraded ? TPL(@"HD") : TPL(@"Original"), hdr, (long)res.pixelWidth, (long)res.pixelHeight, sz]];
     } else {
         [lines addObject:TPL(@"HD not loaded yet")];
     }

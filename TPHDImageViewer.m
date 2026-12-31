@@ -2,6 +2,8 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <ImageIO/ImageIO.h>
 #import <Network/Network.h>
+#import <dlfcn.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import "TPHUD.h"
 #import "TPLocalization.h"
@@ -48,9 +50,76 @@ static UIImageOrientation TPHDOrientationFromEXIF(NSInteger exif) {
     }
 }
 
-// Decodes JPEG/WebP/HEIC/PNG image bytes off the main thread using ImageIO so CoreAnimation never
-// stalls the main thread decoding large high-res bitmaps.
-static UIImage *TPHDDecodeImageData(NSData *data, NSInteger *outWidth, NSInteger *outHeight, BOOL *outHasAlpha) {
+// iOS 17+ UIImageDynamicRangeHigh raw value (safe when compiling against iOS 16.5 SDK).
+static const NSInteger kTPHDDynamicRangeHigh = 2;
+
+static BOOL TPHDImageIsHDR(UIImage *image) {
+    if (!image) return NO;
+    SEL sel = NSSelectorFromString(@"isHighDynamicRange");
+    if ([image respondsToSelector:sel]) {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(image, sel);
+    }
+    return NO;
+}
+
+static NSInteger TPHDGetPreferredDynamicRange(UIImageView *iv) {
+    if (!iv) return -1;
+    SEL sel = NSSelectorFromString(@"preferredImageDynamicRange");
+    if ([iv respondsToSelector:sel]) {
+        return ((NSInteger (*)(id, SEL))objc_msgSend)(iv, sel);
+    }
+    return -1;
+}
+
+static void TPHDSetPreferredDynamicRange(UIImageView *iv, NSInteger range) {
+    if (!iv) return;
+    SEL sel = NSSelectorFromString(@"setPreferredImageDynamicRange:");
+    if ([iv respondsToSelector:sel]) {
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(iv, sel, range);
+    }
+}
+
+static id TPHDSharedHDRImageReader(void) {
+    static id reader;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cfgCls = NSClassFromString(@"UIImageReaderConfiguration");
+        Class readerCls = NSClassFromString(@"UIImageReader");
+        SEL hdrSel = NSSelectorFromString(@"setPrefersHighDynamicRange:");
+        SEL prepSel = NSSelectorFromString(@"setPreparesImagesForDisplay:");
+        SEL makeSel = NSSelectorFromString(@"readerWithConfiguration:");
+        if (cfgCls && readerCls && [cfgCls instancesRespondToSelector:hdrSel] && [readerCls respondsToSelector:makeSel]) {
+            id cfg = [cfgCls new];
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, hdrSel, YES);
+            if ([cfg respondsToSelector:prepSel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, prepSel, YES);
+            }
+            reader = ((id (*)(id, SEL, id))objc_msgSend)(readerCls, makeSel, cfg);
+        }
+    });
+    return reader;
+}
+
+static void TPHDApplyImageIOHDROption(NSMutableDictionary *opts) {
+    static CFStringRef sDecodeRequestKey;
+    static CFStringRef sDecodeToHDRVal;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const CFStringRef *reqPtr = (const CFStringRef *)dlsym(RTLD_DEFAULT, "kCGImageSourceDecodeRequest");
+        const CFStringRef *hdrPtr = (const CFStringRef *)dlsym(RTLD_DEFAULT, "kCGImageSourceDecodeToHDR");
+        if (reqPtr && *reqPtr && hdrPtr && *hdrPtr) {
+            sDecodeRequestKey = *reqPtr;
+            sDecodeToHDRVal = *hdrPtr;
+        }
+    });
+    if (sDecodeRequestKey && sDecodeToHDRVal) {
+        opts[(__bridge id)sDecodeRequestKey] = (__bridge id)sDecodeToHDRVal;
+    }
+}
+
+// Decodes JPEG/WebP/HEIC/PNG image bytes off the main thread while preserving HDR Gain Maps on
+// iOS 17+ (via UIImageReader / ImageIO DecodeToHDR) and preventing main-thread decode stalls.
+static UIImage *TPHDDecodeImageData(NSData *data, NSInteger *outWidth, NSInteger *outHeight, BOOL *outHasAlpha, BOOL *outIsHDR) {
     if (!data.length) return nil;
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!src) return nil;
@@ -75,23 +144,69 @@ static UIImage *TPHDDecodeImageData(NSData *data, NSInteger *outWidth, NSInteger
         CFRelease(props);
     }
 
+    // Primary iOS 17+ path for normal-sized images: UIImageReader preserves Apple/ISO HDR Gain Maps
+    // and prepares the display bitmap off the main thread.
+    if (MAX(rawW, rawH) <= kTPHDMaxDecodeEdge) {
+        id reader = TPHDSharedHDRImageReader();
+        SEL imgSel = NSSelectorFromString(@"imageWithData:");
+        if (reader && [reader respondsToSelector:imgSel]) {
+            UIImage *hdrImg = ((UIImage *(*)(id, SEL, NSData *))objc_msgSend)(reader, imgSel, data);
+            if (hdrImg) {
+                CFRelease(src);
+                CGSize px = [TPHDLightboxHelper pixelSizeOfImage:hdrImg];
+                NSInteger w = (NSInteger)llround(px.width);
+                NSInteger h = (NSInteger)llround(px.height);
+                if (w <= 0 || h <= 0) {
+                    UIImageOrientation o = TPHDOrientationFromEXIF(exif);
+                    BOOL swapped = (o == UIImageOrientationLeft || o == UIImageOrientationRight ||
+                                    o == UIImageOrientationLeftMirrored || o == UIImageOrientationRightMirrored);
+                    w = swapped ? rawH : rawW;
+                    h = swapped ? rawW : rawH;
+                }
+                if (outWidth) *outWidth = w;
+                if (outHeight) *outHeight = h;
+                if (outHasAlpha) *outHasAlpha = foundAlphaProp ? hasAlphaProp : NO;
+                if (outIsHDR) *outIsHDR = TPHDImageIsHDR(hdrImg);
+                return hdrImg;
+            }
+        }
+    }
+
     CGImageRef cg = NULL;
     UIImageOrientation orient = TPHDOrientationFromEXIF(exif);
     if (MAX(rawW, rawH) > kTPHDMaxDecodeEdge) {
-        NSDictionary *opts = @{
+        NSMutableDictionary *opts = [@{
             (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
             (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
             (id)kCGImageSourceShouldCacheImmediately: @YES,
             (id)kCGImageSourceThumbnailMaxPixelSize: @(kTPHDMaxDecodeEdge),
-        };
+        } mutableCopy];
+        TPHDApplyImageIOHDROption(opts);
         cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+        if (!cg) {
+            NSDictionary *sdrOpts = @{
+                (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                (id)kCGImageSourceShouldCacheImmediately: @YES,
+                (id)kCGImageSourceThumbnailMaxPixelSize: @(kTPHDMaxDecodeEdge),
+            };
+            cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)sdrOpts);
+        }
         orient = UIImageOrientationUp;
     } else {
-        NSDictionary *opts = @{
+        NSMutableDictionary *opts = [@{
             (id)kCGImageSourceShouldCache: @YES,
             (id)kCGImageSourceShouldCacheImmediately: @YES,
-        };
+        } mutableCopy];
+        TPHDApplyImageIOHDROption(opts);
         cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+        if (!cg) {
+            NSDictionary *sdrOpts = @{
+                (id)kCGImageSourceShouldCache: @YES,
+                (id)kCGImageSourceShouldCacheImmediately: @YES,
+            };
+            cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)sdrOpts);
+        }
     }
     CFRelease(src);
     if (!cg) return nil;
@@ -109,6 +224,7 @@ static UIImage *TPHDDecodeImageData(NSData *data, NSInteger *outWidth, NSInteger
     if (outWidth) *outWidth = w;
     if (outHeight) *outHeight = h;
     if (outHasAlpha) *outHasAlpha = foundAlphaProp ? hasAlphaProp : NO;
+    if (outIsHDR) *outIsHDR = TPHDImageIsHDR(img);
     return img;
 }
 
@@ -493,6 +609,7 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
             copy.pixelHeight = hit.pixelHeight;
             copy.fileBytes = hit.fileBytes;
             copy.isUpgraded = hit.isUpgraded;
+            copy.isHDR = hit.isHDR;
             copy.hasAlpha = hit.hasAlpha;
             copy.fromCache = YES;
             if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(copy); });
@@ -597,8 +714,8 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
         dispatch_async(self->_decodeQueue, ^{
             if (group.cancelled) return;
             NSInteger pw = 0, ph = 0;
-            BOOL hasAlpha = NO;
-            UIImage *img = TPHDDecodeImageData(data, &pw, &ph, &hasAlpha);
+            BOOL hasAlpha = NO, isHDR = NO;
+            UIImage *img = TPHDDecodeImageData(data, &pw, &ph, &hasAlpha, &isHDR);
             if (!img) {
                 dispatch_async(self->_ioQueue, ^{ [NSFileManager.defaultManager removeItemAtPath:path error:nil]; });
                 dispatch_async(self->_stateQueue, ^{
@@ -616,13 +733,15 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
             res.pixelHeight = ph;
             res.fileBytes = (unsigned long long)data.length;
             res.isUpgraded = (nativeArea <= 0) || (decodedArea > nativeArea * 1.02);
+            res.isHDR = isHDR;
             res.hasAlpha = hasAlpha;
             res.fromCache = YES;
             if ([TPPrefs boolForKey:TPKeyHDCacheEnabled] && res.isUpgraded) {
-                NSUInteger cost = (NSUInteger)MAX(1L, pw) * (NSUInteger)MAX(1L, ph) * 4;
+                NSUInteger bpp = isHDR ? 8 : 4;
+                NSUInteger cost = (NSUInteger)MAX(1L, pw) * (NSUInteger)MAX(1L, ph) * bpp;
                 [self->_memCache setObject:res forKey:group.cacheKey cost:cost];
             }
-            TPHDDebugLog([NSString stringWithFormat:@"disk hit %ldx%ld (%@)", (long)pw, (long)ph, TPHDFormatBytes(res.fileBytes)]);
+            TPHDDebugLog([NSString stringWithFormat:@"disk hit %ldx%ld (%@, hdr=%d)", (long)pw, (long)ph, TPHDFormatBytes(res.fileBytes), isHDR]);
             [self finishGroup:group withResult:res];
         });
     });
@@ -808,8 +927,8 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
             dispatch_async(s->_decodeQueue, ^{
                 if (group.cancelled) return;
                 NSInteger pw = 0, ph = 0;
-                BOOL hasAlpha = NO;
-                UIImage *img = TPHDDecodeImageData(data, &pw, &ph, &hasAlpha);
+                BOOL hasAlpha = NO, isHDR = NO;
+                UIImage *img = TPHDDecodeImageData(data, &pw, &ph, &hasAlpha, &isHDR);
                 if (!img) {
                     dispatch_async(s->_stateQueue, ^{
                         [s downloadCandidates:urls index:idx + 1 forGroup:group];
@@ -831,11 +950,13 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
                 res.pixelHeight = ph;
                 res.fileBytes = (unsigned long long)data.length;
                 res.isUpgraded = upgraded;
+                res.isHDR = isHDR;
                 res.hasAlpha = hasAlpha;
                 res.fromCache = NO;
 
                 if ([TPPrefs boolForKey:TPKeyHDCacheEnabled] && upgraded) {
-                    NSUInteger cost = (NSUInteger)MAX(1L, pw) * (NSUInteger)MAX(1L, ph) * 4;
+                    NSUInteger bpp = isHDR ? 8 : 4;
+                    NSUInteger cost = (NSUInteger)MAX(1L, pw) * (NSUInteger)MAX(1L, ph) * bpp;
                     [s->_memCache setObject:res forKey:group.cacheKey cost:cost];
                     NSString *diskPath = [TPHDImageManager diskPathForKey:group.cacheKey];
                     dispatch_async(s->_ioQueue, ^{
@@ -845,8 +966,8 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
                         [s scheduleThrottledTrim];
                     });
                 }
-                TPHDDebugLog([NSString stringWithFormat:@"loaded %ldx%ld (%@, upgraded=%d)",
-                              (long)pw, (long)ph, TPHDFormatBytes(res.fileBytes), upgraded]);
+                TPHDDebugLog([NSString stringWithFormat:@"loaded %ldx%ld (%@, upgraded=%d, hdr=%d)",
+                              (long)pw, (long)ph, TPHDFormatBytes(res.fileBytes), upgraded, isHDR]);
                 [s finishGroup:group withResult:res];
             });
         });
@@ -938,6 +1059,7 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
     _imageView = [UIImageView new];
     _imageView.contentMode = UIViewContentModeScaleAspectFit;
     _imageView.clipsToBounds = YES;
+    TPHDSetPreferredDynamicRange(_imageView, kTPHDDynamicRangeHigh);
     _imageView.image = self.photo.fallbackImage;
     [_scrollView addSubview:_imageView];
 
@@ -1191,8 +1313,9 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
     if (res.image) {
         _retryBtn.hidden = YES;
         NSString *tag = res.isUpgraded ? TPL(@"HD") : TPL(@"Original");
-        NSMutableString *text = [NSMutableString stringWithFormat:@"%@%@ · %ld × %ld",
-                                 prefix, tag, (long)res.pixelWidth, (long)res.pixelHeight];
+        NSString *hdrTag = res.isHDR ? @" · HDR" : @"";
+        NSMutableString *text = [NSMutableString stringWithFormat:@"%@%@%@ · %ld × %ld",
+                                 prefix, tag, hdrTag, (long)res.pixelWidth, (long)res.pixelHeight];
         if (res.fileBytes > 0) [text appendFormat:@" · %@", TPHDFormatBytes(res.fileBytes)];
         NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
             initWithString:text
@@ -1466,6 +1589,7 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
     overlay.layer.contentsRect = nativeImageView.layer.contentsRect;
     overlay.layer.cornerRadius = nativeImageView.layer.cornerRadius;
     overlay.layer.cornerCurve = nativeImageView.layer.cornerCurve;
+    TPHDSetPreferredDynamicRange(overlay, kTPHDDynamicRangeHigh);
     if (overlay.superview != nativeImageView) {
         // Index 0 sits directly above IGImageView's backing image layer and beneath any Threads subviews.
         [nativeImageView insertSubview:overlay atIndex:0];
@@ -1499,6 +1623,7 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
     if (!CGRectEqualToRect(overlay.layer.contentsRect, nativeImageView.layer.contentsRect)) overlay.layer.contentsRect = nativeImageView.layer.contentsRect;
     if (fabs(overlay.layer.cornerRadius - nativeImageView.layer.cornerRadius) > 0.1) overlay.layer.cornerRadius = nativeImageView.layer.cornerRadius;
     if (overlay.layer.cornerCurve != nativeImageView.layer.cornerCurve) overlay.layer.cornerCurve = nativeImageView.layer.cornerCurve;
+    if (TPHDGetPreferredDynamicRange(overlay) != kTPHDDynamicRangeHigh) TPHDSetPreferredDynamicRange(overlay, kTPHDDynamicRangeHigh);
 }
 
 + (void)removeOverlayFromNativeImgView:(UIImageView *)nativeImageView {
@@ -1543,8 +1668,9 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
         ? [NSString stringWithFormat:@"%ld/%ld · ", (long)photo.photoIndex, (long)photo.photoCount]
         : @"";
     NSString *tag = result.isUpgraded ? TPL(@"HD") : TPL(@"Original");
-    NSMutableString *text = [NSMutableString stringWithFormat:@"%@%@ · %ld × %ld",
-                             prefix, tag, (long)result.pixelWidth, (long)result.pixelHeight];
+    NSString *hdrTag = result.isHDR ? @" · HDR" : @"";
+    NSMutableString *text = [NSMutableString stringWithFormat:@"%@%@%@ · %ld × %ld",
+                             prefix, tag, hdrTag, (long)result.pixelWidth, (long)result.pixelHeight];
     if (result.fileBytes > 0) [text appendFormat:@" · %@", TPHDFormatBytes(result.fileBytes)];
 
     UILabel *l = [UILabel new];
