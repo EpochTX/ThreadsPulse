@@ -42,6 +42,7 @@ static UIColor *TPKofiColor(void) {
 }
 static NSString *sTPCacheSize;   // last measured cache size, shown on the Clear Cache row
 static NSString *sTPHDCacheSize; // last measured HD image cache size
+static CFAbsoluteTime sTPHDCacheMeasuredAt;
 static UIColor *TPAccent(void) { return [TPUI accent]; }
 static UIColor *TPAccentIcon(void) { return [TPUI accentIcon]; }
 
@@ -1315,6 +1316,7 @@ enum { kTPFSDefault, kTPFSSize, kTPFSImported, kTPFSSystem, kTPFSCount };
 @implementation TPSettingsViewController {
     NSString *_downloadPercent;
     BOOL _watchingDownloads;
+    BOOL _watchingHDCache;
     NSArray<NSDictionary *> *_sections;
     CGFloat _headerWidth;
     UIButton *_doneButton;
@@ -1848,6 +1850,10 @@ static UIImage *TPSquareIcon(NSString *symbol, UIColor *bg) {
             [nc addObserver:self selector:@selector(downloadsChanged:) name:name object:nil];
     }
     if (self.isRoot) [self downloadsChanged:[NSNotification notificationWithName:@"refresh" object:nil]];
+    if (!_watchingHDCache) {
+        _watchingHDCache = YES;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(hdCacheChanged:) name:TPHDCacheDidChangeNotification object:nil];
+    }
 }
 
 - (void)viewDidLayoutSubviews {
@@ -2593,7 +2599,8 @@ static UIView *TPChevronAccessory(NSString *value) {
     if ([row[@"action"] isEqualToString:@"clearCache"]) cell.accessoryView = TPSizePillAccessory(sTPCacheSize ?: @"…");
     if ([row[@"action"] isEqualToString:@"clearHDCache"]) {
         static BOOL sTPHDMeasuring;
-        if (!sTPHDCacheSize && !sTPHDMeasuring) {
+        BOOL stale = !sTPHDCacheSize || (CFAbsoluteTimeGetCurrent() - sTPHDCacheMeasuredAt > 2.0);
+        if (stale && !sTPHDMeasuring) {
             sTPHDMeasuring = YES;
             __weak typeof(self) weak = self;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -2602,6 +2609,7 @@ static UIView *TPChevronAccessory(NSString *value) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     sTPHDMeasuring = NO;
                     sTPHDCacheSize = sz;
+                    sTPHDCacheMeasuredAt = CFAbsoluteTimeGetCurrent();
                     [weak.tableView reloadData];
                 });
             });
@@ -3021,10 +3029,22 @@ static unsigned long long TPCacheTotal(NSDictionary<NSString *, NSNumber *> *siz
                                                                        countStyle:NSByteCountFormatterCountStyleFile] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (size) sTPCacheSize = size;
-            if (hdSize) sTPHDCacheSize = hdSize;
+            if (hdSize) {
+                sTPHDCacheSize = hdSize;
+                sTPHDCacheMeasuredAt = CFAbsoluteTimeGetCurrent();
+            }
             [weak.tableView reloadData];
         });
     });
+}
+
+- (void)hdCacheChanged:(NSNotification *)n {
+    sTPHDCacheMeasuredAt = 0;
+    if (!self.isRoot) {
+        [self refreshCacheSize];
+    } else if (self.isSearching) {
+        [self.tableView reloadData];
+    }
 }
 
 - (void)confirmClearHDCache {
@@ -3036,9 +3056,11 @@ static unsigned long long TPCacheTotal(NSDictionary<NSString *, NSNumber *> *siz
             typeof(self) s = weak;
             if (!s) return;
             sTPHDCacheSize = sizeText;
+            sTPHDCacheMeasuredAt = CFAbsoluteTimeGetCurrent();
             if (bytes == 0) {
                 [TPHDImageManager clearCacheWithCompletion:^(unsigned long long freed) {
                     sTPHDCacheSize = [NSByteCountFormatter stringFromByteCount:0 countStyle:NSByteCountFormatterCountStyleFile];
+                    sTPHDCacheMeasuredAt = CFAbsoluteTimeGetCurrent();
                     [weak.tableView reloadData];
                     [TPHUD toast:TPL(@"HD image cache cleared")];
                 }];
@@ -3052,6 +3074,7 @@ static unsigned long long TPCacheTotal(NSDictionary<NSString *, NSNumber *> *siz
             [a addAction:[UIAlertAction actionWithTitle:TPL(@"Clear") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
                 [TPHDImageManager clearCacheWithCompletion:^(unsigned long long freed) {
                     sTPHDCacheSize = [NSByteCountFormatter stringFromByteCount:0 countStyle:NSByteCountFormatterCountStyleFile];
+                    sTPHDCacheMeasuredAt = CFAbsoluteTimeGetCurrent();
                     [weak.tableView reloadData];
                     [TPUI hapticSuccess];
                     NSString *freedText = [NSByteCountFormatter stringFromByteCount:(long long)freed countStyle:NSByteCountFormatterCountStyleFile];
@@ -3280,7 +3303,10 @@ static NSString *TPBytes(unsigned long long n) {
         dispatch_async(dispatch_get_main_queue(), ^{
             typeof(self) s = weak;
             if (s) s->_working = NO;
-            if ([kinds containsObject:@"tphd"]) sTPHDCacheSize = TPBytes(0);
+            if ([kinds containsObject:@"tphd"]) {
+                sTPHDCacheSize = TPBytes(0);
+                sTPHDCacheMeasuredAt = CFAbsoluteTimeGetCurrent();
+            }
             if (done) { done(freed); return; }
             [TPHUD toast:[NSString stringWithFormat:TPL(@"Cleared %@ of cache"), TPBytes(freed)]];
             [s measure];

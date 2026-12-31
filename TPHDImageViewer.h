@@ -2,6 +2,10 @@
 
 @class TPMenuItem;
 
+// Posted on the main queue when HD disk cache changes (clear/trim) or network policy improves.
+extern NSString *const TPHDCacheDidChangeNotification;
+extern NSString *const TPHDNetworkDidBecomeReachableNotification;
+
 // Bridges Tweak.x's existing web-original resolution helpers without duplicating parsing logic.
 typedef void (^TPHDOriginalsReadBlock)(NSURL *page,
                                        BOOL avatars,
@@ -25,6 +29,7 @@ typedef NS_ENUM(NSInteger, TPHDButtonState) {
 @property (nonatomic, copy) NSString *photoKey;
 @property (nonatomic, copy) NSString *altPhotoKey;
 @property (nonatomic, strong) NSURL *nativeURL;
+@property (nonatomic, strong) NSURL *displayedURL;
 @property (nonatomic, strong) UIImage *fallbackImage;
 @property (nonatomic) BOOL singlePhotoPost;
 @property (nonatomic) NSInteger photoIndex;   // 1-based within post photos, 0 if unknown
@@ -66,8 +71,13 @@ typedef NS_ENUM(NSInteger, TPHDButtonState) {
 
 // Asynchronously resolves, downloads, and decodes the highest available image off the main thread.
 // Always calls completion on the main queue unless cancelled via cancelToken:.
+// When cacheOnly is YES, only memory/disk cache is checked with zero network activity.
 - (NSUUID *)loadHDForPhoto:(TPHDPhotoDescriptor *)photo
                forceReload:(BOOL)forceReload
+                completion:(void (^)(TPHDImageResult *result))completion;
+- (NSUUID *)loadHDForPhoto:(TPHDPhotoDescriptor *)photo
+               forceReload:(BOOL)forceReload
+                 cacheOnly:(BOOL)cacheOnly
                 completion:(void (^)(TPHDImageResult *result))completion;
 - (void)cancelToken:(NSUUID *)token;
 @end
@@ -108,4 +118,5 @@ typedef NS_ENUM(NSInteger, TPHDButtonState) {
 
 // True pixel dimensions of a UIImage (accounting for scale and orientation).
 + (CGSize)pixelSizeOfImage:(UIImage *)image;
++ (BOOL)isImageHDR:(UIImage *)image;
 @end
