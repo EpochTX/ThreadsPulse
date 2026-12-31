@@ -1011,10 +1011,10 @@ static BOOL TPItemsHaveImage(NSArray<NSDictionary *> *items) {
     return NO;
 }
 
-static void TPUpgradeFromPage(NSURL *page, BOOL avatars, NSString *label, NSString *hudTitle,
+static void TPUpgradeFromPage(NSURL *page, BOOL avatars, BOOL lone, NSString *label, NSString *hudTitle,
                               NSArray<NSDictionary *> *items, void (^done)(NSArray<NSDictionary *> *));
 
-static void TPUpgradeToOriginals(NSString *code, NSArray<NSDictionary *> *items, void (^done)(NSArray<NSDictionary *> *)) {
+static void TPUpgradeToOriginalsWithLone(NSString *code, NSArray<NSDictionary *> *items, BOOL lone, void (^done)(NSArray<NSDictionary *> *)) {
     BOOL hasImage = TPItemsHaveImage(items);
     if (!hasImage) { done(items); return; }
     if (!code) {
@@ -1023,7 +1023,11 @@ static void TPUpgradeToOriginals(NSString *code, NSArray<NSDictionary *> *items,
         return;
     }
     NSURL *page = [NSURL URLWithString:[@"https://www.threads.com/t/" stringByAppendingString:code]];
-    TPUpgradeFromPage(page, NO, [@"code " stringByAppendingString:code], TPL(@"Getting original photos…"), items, done);
+    TPUpgradeFromPage(page, NO, lone, [@"code " stringByAppendingString:code], TPL(@"Getting original photos…"), items, done);
+}
+
+static void TPUpgradeToOriginals(NSString *code, NSArray<NSDictionary *> *items, void (^done)(NSArray<NSDictionary *> *)) {
+    TPUpgradeToOriginalsWithLone(code, items, YES, done);
 }
 
 // Reads a page on threads.com, as a desktop browser and then as a phone if that had no photos, and gives
@@ -1098,7 +1102,7 @@ static NSInteger TPImageCount(NSArray<NSDictionary *> *items) {
     return n;
 }
 
-static void TPUpgradeFromPage(NSURL *page, BOOL avatars, NSString *label, NSString *hudTitle,
+static void TPUpgradeFromPage(NSURL *page, BOOL avatars, BOOL lone, NSString *label, NSString *hudTitle,
                               NSArray<NSDictionary *> *items, void (^done)(NSArray<NSDictionary *> *)) {
     NSLock *lock = [NSLock new];
     __block BOOL finished = NO;
@@ -1127,7 +1131,7 @@ static void TPUpgradeFromPage(NSURL *page, BOOL avatars, NSString *label, NSStri
         if (stop) [t cancel];
     }, ^(NSDictionary<NSString *, NSURL *> *originals, NSString *log) {
         NSInteger matched = 0;
-        NSArray<NSDictionary *> *out = TPItemsWithOriginals(items, originals, !avatars, &matched);
+        NSArray<NSDictionary *> *out = TPItemsWithOriginals(items, originals, lone && !avatars, &matched);
         NSString *report = [log stringByAppendingFormat:@"[original] %@ · matched %ld/%ld\n", label, (long)matched, (long)TPImageCount(items)];
         dispatch_async(dispatch_get_main_queue(), ^{
             [lock lock];
@@ -1894,7 +1898,8 @@ static void TPDownloadLightboxImages(UIView *host, BOOL all) {
 
     NSDictionary *ctx = TPPostContextForLightbox(host);
     if ([TPPrefs boolForKey:TPKeyOriginalImage]) {
-        TPUpgradeToOriginals(ctx[@"code"], items, ^(NSArray<NSDictionary *> *upgraded) {
+        BOOL singlePhoto = all || (TPLightboxCarouselChildren(host).count <= 1 && TPLightboxPagesPhotos(host, nil).count <= 1);
+        TPUpgradeToOriginalsWithLone(ctx[@"code"], items, singlePhoto, ^(NSArray<NSDictionary *> *upgraded) {
             [TPDownloader downloadItems:upgraded context:ctx];
         });
     } else {
@@ -1945,6 +1950,7 @@ static const void *kTPLBCellHDStateKey = &kTPLBCellHDStateKey;
 @property (nonatomic, strong) NSUUID *loadToken;
 @property (nonatomic) TPHDButtonState buttonState;
 @property (nonatomic) BOOL autoAttempted;
+@property (nonatomic) BOOL manualRequested;
 @property (nonatomic) BOOL badgeShown;
 @property (nonatomic, weak) UIImageView *overlayHostView;
 @property (nonatomic, strong) TPHDImageResult *lastResult;
@@ -2055,7 +2061,9 @@ static BOOL TPLBChainAnimating(UIView *v) {
                 }
             } else if (photoCls && [cur isKindOfClass:photoCls]) {
                 TPLBCellHDState *st = objc_getAssociatedObject(cur, kTPLBCellHDStateKey);
-                if (st && st.lastResult.image && !st.overlayHostView && [TPPrefs integerForKey:TPKeyHDLoadMode] == 1) {
+                if (st && st.overlayHostView) {
+                    [TPHDLightboxHelper syncOverlayLayoutInNativeImgView:st.overlayHostView];
+                } else if (st && st.lastResult.image && st.lastResult.isUpgraded && (st.manualRequested || [TPPrefs integerForKey:TPKeyHDLoadMode] == 1)) {
                     TPLBCheckPhotoCellHD(cur);
                 }
             }
@@ -2301,6 +2309,7 @@ static void TPLBResetCellHDState(UIView *cell) {
         st.photoKey = nil;
         st.buttonState = TPHDButtonStateIdle;
         st.autoAttempted = NO;
+        st.manualRequested = NO;
         st.badgeShown = NO;
         st.lastResult = nil;
     }
@@ -2316,10 +2325,11 @@ static void TPLBSyncHDButtonForVC(UIViewController *vc, UIView *host) {
     if (host && cur && cur != host) return;
     TPLBCellHDState *st = host ? objc_getAssociatedObject(host, kTPLBCellHDStateKey) : nil;
     TPHDButtonState state = st ? st.buttonState : TPHDButtonStateIdle;
-    if (state == TPHDButtonStateIdle && host) {
-        TPHDPhotoDescriptor *desc = TPLightboxPhotoDescriptor(host);
-        TPHDImageResult *cached = desc.photoKey.length ? [[TPHDImageManager shared] cachedMemoryResultForPhotoKey:desc.photoKey] : nil;
-        if (cached && cached.isUpgraded) state = TPHDButtonStateReady;
+    if (state == TPHDButtonStateReady) {
+        UIImageView *iv = st.overlayHostView ?: (host ? TPLargestImageView(host) : nil);
+        if (!st.photoKey.length || !iv || ![TPHDLightboxHelper hasActiveOverlayForPhotoKey:st.photoKey inNativeImgView:iv]) {
+            state = TPHDButtonStateIdle;
+        }
     }
     [TPHDLightboxHelper setButton:hdBtn state:state];
 }
@@ -2330,7 +2340,7 @@ static void TPLBOpenHDViewer(UIView *host, UIViewController *vc, BOOL forceReloa
     if (!desc) { [TPHUD toast:TPL(@"No image found")]; return; }
     __weak UIView *weakHost = host;
     __weak UIViewController *weakVC = vc;
-    NSString *key = desc.photoKey;
+    NSString *key = desc.cacheKey;
     [TPHDImageViewerController presentFrom:vc photo:desc forceReload:forceReload onLoaded:^(TPHDImageResult *result) {
         UIView *h = weakHost;
         UIViewController *v = weakVC;
@@ -2343,15 +2353,123 @@ static void TPLBOpenHDViewer(UIView *host, UIViewController *vc, BOOL forceReloa
         if (st.photoKey.length && key.length && ![st.photoKey isEqualToString:key]) return;
         st.photoKey = key;
         st.lastResult = result;
-        st.buttonState = result.isUpgraded ? TPHDButtonStateReady : TPHDButtonStateIdle;
-        if ([TPPrefs integerForKey:TPKeyHDLoadMode] == 1 && h.window) {
+        if (result.isUpgraded && h.window) {
             UIImageView *iv = TPLargestImageView(h);
-            if (iv && [TPHDLightboxHelper applyOverlayImage:result.image photoKey:key toNativeImgView:iv animated:NO]) {
+            if (iv && [TPHDLightboxHelper applyOverlayImage:result.image hasAlpha:result.hasAlpha photoKey:key toNativeImgView:iv animated:NO]) {
                 st.overlayHostView = iv;
+                st.manualRequested = YES;
+                st.buttonState = TPHDButtonStateReady;
+            } else {
+                st.buttonState = TPHDButtonStateIdle;
             }
+        } else {
+            st.buttonState = TPHDButtonStateIdle;
         }
         if (v) TPLBSyncHDButtonForVC(v, h);
     }];
+}
+
+static void TPLBApplyResultInPlace(UIView *host, UIViewController *vc, TPHDPhotoDescriptor *desc,
+                                   TPLBCellHDState *st, TPHDImageResult *result, BOOL isManual) {
+    NSString *key = desc.cacheKey;
+    if (!result.image) {
+        st.buttonState = TPHDButtonStateIdle;
+        if (vc) TPLBSyncHDButtonForVC(vc, host);
+        if (isManual && TPCellIsCentered(host)) [TPHUD toast:TPL(@"Failed to load HD image")];
+        return;
+    }
+
+    st.lastResult = result;
+    UIImageView *iv = TPLargestImageView(host);
+    if (iv && [TPHDLightboxHelper applyOverlayImage:result.image hasAlpha:result.hasAlpha photoKey:key toNativeImgView:iv animated:YES]) {
+        st.overlayHostView = iv;
+        st.buttonState = TPHDButtonStateReady;
+        if ((isManual || !st.badgeShown) && TPCellIsCentered(host) && vc.view) {
+            st.badgeShown = YES;
+            [TPHDLightboxHelper showResolutionBadgeInView:vc.view result:result photo:desc];
+        }
+        if (vc) TPLBSyncHDButtonForVC(vc, host);
+        return;
+    }
+
+    // Native view could not attach the overlay. If already at max available resolution, keep the
+    // single native layer untouched and show the resolution badge on manual taps. Only fall back
+    // to the standalone viewer when a genuinely higher-resolution image couldn't overlay in-place.
+    st.buttonState = TPHDButtonStateIdle;
+    if (vc) TPLBSyncHDButtonForVC(vc, host);
+    if (isManual && TPCellIsCentered(host)) {
+        if (result.isUpgraded) {
+            TPLBOpenHDViewer(host, vc, NO);
+        } else if (vc.view) {
+            [TPHDLightboxHelper showResolutionBadgeInView:vc.view result:result photo:desc];
+        }
+    }
+}
+
+static void TPLBLoadHDInPlace(UIView *host, UIViewController *vc, TPHDPhotoDescriptor *desc,
+                              BOOL isManual, BOOL forceReload) {
+    if (!host || !host.window || !vc || !desc) return;
+    NSString *key = desc.cacheKey;
+    if (!key.length) {
+        if (isManual) [TPHUD toast:TPL(@"No image found")];
+        return;
+    }
+
+    TPLBCellHDState *st = objc_getAssociatedObject(host, kTPLBCellHDStateKey);
+    if (st && st.photoKey.length && ![st.photoKey isEqualToString:key]) {
+        TPLBResetCellHDState(host);
+    }
+    if (!st) {
+        st = [TPLBCellHDState new];
+        objc_setAssociatedObject(host, kTPLBCellHDStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (st.loadToken) {
+        [[TPHDImageManager shared] cancelToken:st.loadToken];
+        st.loadToken = nil;
+    }
+    st.photoKey = key;
+    if (isManual) st.manualRequested = YES;
+    else st.autoAttempted = YES;
+
+    if (!forceReload) {
+        TPHDImageResult *memHit = [[TPHDImageManager shared] cachedMemoryResultForPhotoKey:key];
+        if (memHit && memHit.image) {
+            TPLBApplyResultInPlace(host, vc, desc, st, memHit, isManual);
+            return;
+        }
+    }
+
+    st.buttonState = TPHDButtonStateLoading;
+    TPLBSyncHDButtonForVC(vc, host);
+
+    __weak UIView *weakHost = host;
+    __weak UIViewController *weakVC = vc;
+    st.loadToken = [[TPHDImageManager shared] loadHDForPhoto:desc forceReload:forceReload completion:^(TPHDImageResult *result) {
+        UIView *h2 = weakHost;
+        UIViewController *v2 = weakVC;
+        if (!h2 || !h2.window) return;
+        TPLBCellHDState *cur2 = objc_getAssociatedObject(h2, kTPLBCellHDStateKey);
+        if (!cur2 || ![cur2.photoKey isEqualToString:key]) return;
+        cur2.loadToken = nil;
+        TPLBApplyResultInPlace(h2, v2, desc, cur2, result, isManual);
+    }];
+}
+
+static void TPLBHandleHDTap(UIView *host, UIViewController *vc) {
+    if (!host || !vc) return;
+    TPHDPhotoDescriptor *desc = TPLightboxPhotoDescriptor(host);
+    if (!desc) { [TPHUD toast:TPL(@"No image found")]; return; }
+    NSString *key = desc.cacheKey;
+    TPLBCellHDState *st = objc_getAssociatedObject(host, kTPLBCellHDStateKey);
+    if (st && [st.photoKey isEqualToString:key]) {
+        if (st.buttonState == TPHDButtonStateLoading) return;
+        UIImageView *iv = st.overlayHostView ?: TPLargestImageView(host);
+        if (iv && [TPHDLightboxHelper hasActiveOverlayForPhotoKey:key inNativeImgView:iv] && st.lastResult.image) {
+            if (vc.view) [TPHDLightboxHelper showResolutionBadgeInView:vc.view result:st.lastResult photo:desc];
+            return;
+        }
+    }
+    TPLBLoadHDInPlace(host, vc, desc, YES, NO);
 }
 
 static void TPLBShowHDInfo(UIView *host) {
@@ -2360,7 +2478,8 @@ static void TPLBShowHDInfo(UIView *host) {
     if (!desc) { [TPHUD toast:TPL(@"No image found")]; return; }
     CGSize natPx = [TPHDLightboxHelper pixelSizeOfImage:desc.fallbackImage];
     TPLBCellHDState *st = objc_getAssociatedObject(host, kTPLBCellHDStateKey);
-    TPHDImageResult *res = st.lastResult ?: (desc.photoKey.length ? [[TPHDImageManager shared] cachedMemoryResultForPhotoKey:desc.photoKey] : nil);
+    NSString *key = desc.cacheKey;
+    TPHDImageResult *res = st.lastResult ?: (key.length ? [[TPHDImageManager shared] cachedMemoryResultForPhotoKey:key] : nil);
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     if (natPx.width > 0 && natPx.height > 0) {
         [lines addObject:[NSString stringWithFormat:@"%@: %.0f × %.0f", TPL(@"Native"), natPx.width, natPx.height]];
@@ -2384,21 +2503,39 @@ static void TPLBCheckPhotoCellHD(UIView *host) {
     }
 
     TPHDPhotoDescriptor *desc = TPLightboxPhotoDescriptor(host);
-    NSString *key = desc.photoKey;
+    NSString *key = desc.cacheKey;
     TPLBCellHDState *st = objc_getAssociatedObject(host, kTPLBCellHDStateKey);
 
     if (st && st.photoKey.length && key.length && ![st.photoKey isEqualToString:key]) {
         TPLBResetCellHDState(host);
     }
     if (st.overlayHostView) {
-        [TPHDLightboxHelper syncOverlayLayoutInNativeImgView:st.overlayHostView];
+        if (!st.overlayHostView.window || ![TPHDLightboxHelper hasActiveOverlayForPhotoKey:key inNativeImgView:st.overlayHostView]) {
+            st.overlayHostView = nil;
+        } else {
+            [TPHDLightboxHelper syncOverlayLayoutInNativeImgView:st.overlayHostView];
+        }
     }
 
     if (!TPCellIsCentered(host)) return;
     UIViewController *vc = TPLightboxController(host);
     if (!vc) return;
 
-    // Manual mode: never auto-fetch or modify the native cell; only keep button state in sync.
+    // Retry deferred overlay attachment once IGImageView finishes laying out (for both Auto and Manual in-place HD).
+    if (st && [st.photoKey isEqualToString:key] && st.lastResult.image && st.lastResult.isUpgraded && !st.overlayHostView
+        && (st.manualRequested || [TPPrefs integerForKey:TPKeyHDLoadMode] == 1)) {
+        UIImageView *iv = TPLargestImageView(host);
+        if (iv && [TPHDLightboxHelper applyOverlayImage:st.lastResult.image hasAlpha:st.lastResult.hasAlpha photoKey:key toNativeImgView:iv animated:YES]) {
+            st.overlayHostView = iv;
+            st.buttonState = TPHDButtonStateReady;
+            if (!st.badgeShown && vc.view) {
+                st.badgeShown = YES;
+                [TPHDLightboxHelper showResolutionBadgeInView:vc.view result:st.lastResult photo:desc];
+            }
+        }
+    }
+
+    // Manual mode: never auto-fetch on open; keep button state in sync with any in-place overlay.
     if ([TPPrefs integerForKey:TPKeyHDLoadMode] != 1) {
         TPLBSyncHDButtonForVC(vc, host);
         return;
@@ -2410,19 +2547,7 @@ static void TPLBCheckPhotoCellHD(UIView *host) {
         objc_setAssociatedObject(host, kTPLBCellHDStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
-    if (st.autoAttempted && [st.photoKey isEqualToString:key]) {
-        // Retry attaching the passive overlay once IGImageView finishes laying out.
-        if (st.lastResult.image && !st.overlayHostView) {
-            UIImageView *iv = TPLargestImageView(host);
-            if (iv && [TPHDLightboxHelper applyOverlayImage:st.lastResult.image photoKey:key toNativeImgView:iv animated:YES]) {
-                st.overlayHostView = iv;
-                st.buttonState = TPHDButtonStateReady;
-                if (!st.badgeShown && vc.view) {
-                    st.badgeShown = YES;
-                    [TPHDLightboxHelper showResolutionBadgeInView:vc.view result:st.lastResult photo:desc];
-                }
-            }
-        }
+    if ((st.autoAttempted || st.manualRequested) && [st.photoKey isEqualToString:key]) {
         TPLBSyncHDButtonForVC(vc, host);
         return;
     }
@@ -2433,19 +2558,7 @@ static void TPLBCheckPhotoCellHD(UIView *host) {
     // Memory cache hit requires zero network traffic and applies immediately.
     TPHDImageResult *memHit = [[TPHDImageManager shared] cachedMemoryResultForPhotoKey:key];
     if (memHit && memHit.image) {
-        st.lastResult = memHit;
-        UIImageView *iv = TPLargestImageView(host);
-        if (iv && [TPHDLightboxHelper applyOverlayImage:memHit.image photoKey:key toNativeImgView:iv animated:YES]) {
-            st.overlayHostView = iv;
-            st.buttonState = TPHDButtonStateReady;
-            if (!st.badgeShown && vc.view) {
-                st.badgeShown = YES;
-                [TPHDLightboxHelper showResolutionBadgeInView:vc.view result:memHit photo:desc];
-            }
-        } else {
-            st.buttonState = memHit.isUpgraded ? TPHDButtonStateReady : TPHDButtonStateIdle;
-        }
-        TPLBSyncHDButtonForVC(vc, host);
+        TPLBApplyResultInPlace(host, vc, desc, st, memHit, NO);
         return;
     }
 
@@ -2456,41 +2569,13 @@ static void TPLBCheckPhotoCellHD(UIView *host) {
         UIViewController *v = weakVC;
         if (!h || !h.window || !v) return;
         TPLBCellHDState *cur = objc_getAssociatedObject(h, kTPLBCellHDStateKey);
-        if (!cur || ![cur.photoKey isEqualToString:key]) return;
+        if (!cur || ![cur.photoKey isEqualToString:key] || cur.manualRequested) return;
         if (!allowed) {
             cur.buttonState = TPHDButtonStateIdle;
             TPLBSyncHDButtonForVC(v, h);
             return;
         }
-        cur.buttonState = TPHDButtonStateLoading;
-        TPLBSyncHDButtonForVC(v, h);
-
-        cur.loadToken = [[TPHDImageManager shared] loadHDForPhoto:desc forceReload:NO completion:^(TPHDImageResult *result) {
-            UIView *h2 = weakHost;
-            UIViewController *v2 = weakVC;
-            if (!h2 || !h2.window) return;
-            TPLBCellHDState *cur2 = objc_getAssociatedObject(h2, kTPLBCellHDStateKey);
-            if (!cur2 || ![cur2.photoKey isEqualToString:key]) return;
-            cur2.loadToken = nil;
-            if (result.image) {
-                cur2.lastResult = result;
-                UIImageView *iv = TPLargestImageView(h2);
-                if (iv && [TPHDLightboxHelper applyOverlayImage:result.image photoKey:key toNativeImgView:iv animated:YES]) {
-                    cur2.overlayHostView = iv;
-                    cur2.buttonState = TPHDButtonStateReady;
-                    if (!cur2.badgeShown && TPCellIsCentered(h2) && v2.view) {
-                        cur2.badgeShown = YES;
-                        [TPHDLightboxHelper showResolutionBadgeInView:v2.view result:result photo:desc];
-                    }
-                } else {
-                    // Preconditions didn't pass (already native resolution or view mismatch): leave native view untouched.
-                    cur2.buttonState = result.isUpgraded ? TPHDButtonStateReady : TPHDButtonStateIdle;
-                }
-            } else {
-                cur2.buttonState = TPHDButtonStateIdle;
-            }
-            if (v2) TPLBSyncHDButtonForVC(v2, h2);
-        }];
+        TPLBLoadHDInPlace(h, v, desc, NO, NO);
     }];
 }
 
@@ -2586,12 +2671,18 @@ static void TPEnsureLightboxButton(UIView *host) {
         TPMenuItem *openViewer = [TPMenuItem itemWithKey:@"Open HD Viewer" symbol:@"arrow.up.left.and.arrow.down.right"
                                                  handler:^{ UIView *h = current(); if (h) TPLBOpenHDViewer(h, wvc, NO); }];
         TPMenuItem *reloadHD = [TPMenuItem itemWithKey:@"Reload HD Image" symbol:@"arrow.clockwise"
-                                               handler:^{ UIView *h = current(); if (h) TPLBOpenHDViewer(h, wvc, YES); }];
+                                               handler:^{
+            UIView *h = current();
+            if (!h || !wvc) return;
+            TPHDPhotoDescriptor *d = TPLightboxPhotoDescriptor(h);
+            if (d) TPLBLoadHDInPlace(h, wvc, d, YES, YES);
+            else [TPHUD toast:TPL(@"No image found")];
+        }];
         TPMenuItem *imgInfo = [TPMenuItem itemWithKey:@"Image Info" symbol:@"info.circle"
                                               handler:^{ UIView *h = current(); if (h) TPLBShowHDInfo(h); }];
         hd = [TPHDLightboxHelper hdButtonWithDiameter:d onTap:^{
             UIView *h = current();
-            if (h) TPLBOpenHDViewer(h, wvc, NO);
+            if (h && wvc) TPLBHandleHDTap(h, wvc);
         } menuItems:@[openViewer, reloadHD, imgInfo]];
         objc_setAssociatedObject(hd, kTPLBOwnButtonKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(vc, kTPLBHDBtnKey, hd, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -3452,7 +3543,7 @@ static void TPDownloadAvatarFromPictureView(UIView *pic) {
     if ([username isKindOfClass:[NSString class]] && [username length]) ctx[@"author"] = username;
     if ([TPPrefs boolForKey:TPKeyOriginalAvatar] && [username isKindOfClass:[NSString class]] && [username length] && item[@"key"]) {
         NSURL *page = [NSURL URLWithString:[@"https://www.threads.com/@" stringByAppendingString:username]];
-        TPUpgradeFromPage(page, YES, [@"@" stringByAppendingString:username], TPL(@"Getting original photo…"), @[item],
+        TPUpgradeFromPage(page, YES, NO, [@"@" stringByAppendingString:username], TPL(@"Getting original photo…"), @[item],
                           ^(NSArray<NSDictionary *> *upgraded) { [TPDownloader downloadItems:upgraded context:ctx]; });
     } else {
         [TPDownloader downloadItems:@[item] context:ctx];

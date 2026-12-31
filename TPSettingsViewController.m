@@ -3272,8 +3272,7 @@ static NSString *TPBytes(unsigned long long n) {
         unsigned long long freed = 0;
         for (NSString *k in kinds) {
             if ([k isEqualToString:@"tphd"]) {
-                freed += TPRemovePaths(TPLiveCachePaths(k));
-                [TPHDImageManager clearCacheWithCompletion:nil];
+                freed += [TPHDImageManager clearCacheSync];
             } else {
                 freed += TPRemovePaths(TPLiveCachePaths(k));
             }

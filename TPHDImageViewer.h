@@ -29,6 +29,7 @@ typedef NS_ENUM(NSInteger, TPHDButtonState) {
 @property (nonatomic) BOOL singlePhotoPost;
 @property (nonatomic) NSInteger photoIndex;   // 1-based within post photos, 0 if unknown
 @property (nonatomic) NSInteger photoCount;   // total photos in post, 0 if unknown
+- (NSString *)cacheKey;
 @end
 
 @interface TPHDImageResult : NSObject
@@ -38,6 +39,7 @@ typedef NS_ENUM(NSInteger, TPHDButtonState) {
 @property (nonatomic) NSInteger pixelHeight;
 @property (nonatomic) unsigned long long fileBytes;
 @property (nonatomic) BOOL isUpgraded;        // YES when resolved URL/pixels improved on the native image
+@property (nonatomic) BOOL hasAlpha;
 @property (nonatomic) BOOL fromCache;
 @property (nonatomic, strong) NSError *error;
 @end
@@ -52,6 +54,7 @@ typedef NS_ENUM(NSInteger, TPHDButtonState) {
 + (unsigned long long)diskCacheSize;
 + (unsigned long long)cacheLimitBytes;
 + (void)clearCacheWithCompletion:(void (^)(unsigned long long freedBytes))completion;
++ (unsigned long long)clearCacheSync; // off-main-thread only; serialized on the HD cache I/O queue
 + (void)trimDiskCacheAsync;
 
 // Network policy check for Auto-HD mode (respects TPKeyHDWifiOnly).
@@ -88,6 +91,7 @@ typedef NS_ENUM(NSInteger, TPHDButtonState) {
 // IGImageView.image or scroll/zoom state. Returns NO if preconditions fail (aspect ratio mismatch,
 // missing view/bounds, or no real pixel gain), leaving the native view untouched.
 + (BOOL)applyOverlayImage:(UIImage *)hdImage
+                 hasAlpha:(BOOL)hasAlpha
                  photoKey:(NSString *)photoKey
           toNativeImgView:(UIImageView *)nativeImageView
                  animated:(BOOL)animated;

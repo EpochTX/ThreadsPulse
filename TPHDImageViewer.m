@@ -48,17 +48,9 @@ static UIImageOrientation TPHDOrientationFromEXIF(NSInteger exif) {
     }
 }
 
-static BOOL TPHDImageHasAlpha(UIImage *image) {
-    CGImageRef cg = image.CGImage;
-    if (!cg) return NO;
-    CGImageAlphaInfo info = CGImageGetAlphaInfo(cg);
-    return info == kCGImageAlphaFirst || info == kCGImageAlphaLast ||
-           info == kCGImageAlphaPremultipliedFirst || info == kCGImageAlphaPremultipliedLast;
-}
-
 // Decodes JPEG/WebP/HEIC/PNG image bytes off the main thread using ImageIO so CoreAnimation never
 // stalls the main thread decoding large high-res bitmaps.
-static UIImage *TPHDDecodeImageData(NSData *data, NSInteger *outWidth, NSInteger *outHeight) {
+static UIImage *TPHDDecodeImageData(NSData *data, NSInteger *outWidth, NSInteger *outHeight, BOOL *outHasAlpha) {
     if (!data.length) return nil;
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!src) return nil;
@@ -68,14 +60,18 @@ static UIImage *TPHDDecodeImageData(NSData *data, NSInteger *outWidth, NSInteger
     }
 
     NSInteger rawW = 0, rawH = 0, exif = 1;
+    BOOL hasAlphaProp = NO;
+    BOOL foundAlphaProp = NO;
     CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
     if (props) {
         NSNumber *wNum = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
         NSNumber *hNum = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
         NSNumber *oNum = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+        NSNumber *aNum = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyHasAlpha);
         rawW = wNum.integerValue;
         rawH = hNum.integerValue;
         if (oNum) exif = oNum.integerValue;
+        if (aNum) { foundAlphaProp = YES; hasAlphaProp = aNum.boolValue; }
         CFRelease(props);
     }
 
@@ -112,6 +108,7 @@ static UIImage *TPHDDecodeImageData(NSData *data, NSInteger *outWidth, NSInteger
     CGImageRelease(cg);
     if (outWidth) *outWidth = w;
     if (outHeight) *outHeight = h;
+    if (outHasAlpha) *outHasAlpha = foundAlphaProp ? hasAlphaProp : NO;
     return img;
 }
 
@@ -120,6 +117,9 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
 }
 
 @implementation TPHDPhotoDescriptor
+- (NSString *)cacheKey {
+    return self.photoKey.length ? self.photoKey : self.nativeURL.absoluteString;
+}
 @end
 
 @implementation TPHDImageResult
@@ -160,7 +160,7 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
 @property (nonatomic, strong) NSUUID *pageWaiterToken;
 @property (nonatomic, copy) NSString *pageFetchCode;
 @property (nonatomic, strong) NSURLSessionTask *downloadTask;
-@property (nonatomic) BOOL cancelled;
+@property (atomic) BOOL cancelled;
 @property (nonatomic) BOOL finished;
 @end
 @implementation TPHDLoadGroup
@@ -318,6 +318,21 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
     });
 }
 
++ (unsigned long long)clearCacheSync {
+    TPHDImageManager *mgr = [self shared];
+    [mgr->_memCache removeAllObjects];
+    dispatch_async(mgr->_stateQueue, ^{
+        [mgr->_pageCache removeAllObjects];
+    });
+    __block unsigned long long before = 0;
+    dispatch_sync(mgr->_ioQueue, ^{
+        before = [self diskCacheSize];
+        NSString *dir = [self cacheDirectory];
+        [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+    });
+    return before;
+}
+
 + (void)trimDiskCacheAsync {
     TPHDImageManager *mgr = [self shared];
     dispatch_async(mgr->_ioQueue, ^{
@@ -459,7 +474,7 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
 - (NSUUID *)loadHDForPhoto:(TPHDPhotoDescriptor *)photo
                forceReload:(BOOL)forceReload
                 completion:(void (^)(TPHDImageResult *result))completion {
-    NSString *cacheKey = photo.photoKey.length ? photo.photoKey : photo.nativeURL.absoluteString;
+    NSString *cacheKey = photo.cacheKey;
     if (!photo || !cacheKey.length) {
         TPHDImageResult *res = [TPHDImageResult new];
         res.error = [NSError errorWithDomain:kTPHDErrorDomain code:1 userInfo:@{ NSLocalizedDescriptionKey: TPL(@"No image found") }];
@@ -478,6 +493,7 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
             copy.pixelHeight = hit.pixelHeight;
             copy.fileBytes = hit.fileBytes;
             copy.isUpgraded = hit.isUpgraded;
+            copy.hasAlpha = hit.hasAlpha;
             copy.fromCache = YES;
             if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(copy); });
             return nil;
@@ -579,8 +595,10 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
         [fm setAttributes:@{ NSFileModificationDate: [NSDate date] } ofItemAtPath:path error:nil];
 
         dispatch_async(self->_decodeQueue, ^{
+            if (group.cancelled) return;
             NSInteger pw = 0, ph = 0;
-            UIImage *img = TPHDDecodeImageData(data, &pw, &ph);
+            BOOL hasAlpha = NO;
+            UIImage *img = TPHDDecodeImageData(data, &pw, &ph, &hasAlpha);
             if (!img) {
                 dispatch_async(self->_ioQueue, ^{ [NSFileManager.defaultManager removeItemAtPath:path error:nil]; });
                 dispatch_async(self->_stateQueue, ^{
@@ -597,9 +615,10 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
             res.pixelWidth = pw;
             res.pixelHeight = ph;
             res.fileBytes = (unsigned long long)data.length;
-            res.isUpgraded = (nativeArea <= 0) || (decodedArea > nativeArea * 1.04);
+            res.isUpgraded = (nativeArea <= 0) || (decodedArea > nativeArea * 1.02);
+            res.hasAlpha = hasAlpha;
             res.fromCache = YES;
-            if ([TPPrefs boolForKey:TPKeyHDCacheEnabled]) {
+            if ([TPPrefs boolForKey:TPKeyHDCacheEnabled] && res.isUpgraded) {
                 NSUInteger cost = (NSUInteger)MAX(1L, pw) * (NSUInteger)MAX(1L, ph) * 4;
                 [self->_memCache setObject:res forKey:group.cacheKey cost:cost];
             }
@@ -787,8 +806,10 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
             }
 
             dispatch_async(s->_decodeQueue, ^{
+                if (group.cancelled) return;
                 NSInteger pw = 0, ph = 0;
-                UIImage *img = TPHDDecodeImageData(data, &pw, &ph);
+                BOOL hasAlpha = NO;
+                UIImage *img = TPHDDecodeImageData(data, &pw, &ph, &hasAlpha);
                 if (!img) {
                     dispatch_async(s->_stateQueue, ^{
                         [s downloadCandidates:urls index:idx + 1 forGroup:group];
@@ -799,7 +820,9 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
                 CGSize nativePx = [TPHDLightboxHelper pixelSizeOfImage:group.photo.fallbackImage];
                 double nativeArea = nativePx.width * nativePx.height;
                 double decodedArea = (double)pw * (double)ph;
-                BOOL upgraded = (idx == 0 && group.upgradedURLMatched) || (nativeArea > 0 && decodedArea > nativeArea * 1.04);
+                BOOL upgraded = (nativeArea > 0)
+                    ? (decodedArea > nativeArea * 1.02)
+                    : (idx == 0 && group.upgradedURLMatched);
 
                 TPHDImageResult *res = [TPHDImageResult new];
                 res.image = img;
@@ -808,20 +831,19 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
                 res.pixelHeight = ph;
                 res.fileBytes = (unsigned long long)data.length;
                 res.isUpgraded = upgraded;
+                res.hasAlpha = hasAlpha;
                 res.fromCache = NO;
 
-                if ([TPPrefs boolForKey:TPKeyHDCacheEnabled]) {
+                if ([TPPrefs boolForKey:TPKeyHDCacheEnabled] && upgraded) {
                     NSUInteger cost = (NSUInteger)MAX(1L, pw) * (NSUInteger)MAX(1L, ph) * 4;
                     [s->_memCache setObject:res forKey:group.cacheKey cost:cost];
-                    if (upgraded) {
-                        NSString *diskPath = [TPHDImageManager diskPathForKey:group.cacheKey];
-                        dispatch_async(s->_ioQueue, ^{
-                            NSString *dir = [TPHDImageManager cacheDirectory];
-                            [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-                            [data writeToFile:diskPath atomically:YES];
-                            [s scheduleThrottledTrim];
-                        });
-                    }
+                    NSString *diskPath = [TPHDImageManager diskPathForKey:group.cacheKey];
+                    dispatch_async(s->_ioQueue, ^{
+                        NSString *dir = [TPHDImageManager cacheDirectory];
+                        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                        [data writeToFile:diskPath atomically:YES];
+                        [s scheduleThrottledTrim];
+                    });
                 }
                 TPHDDebugLog([NSString stringWithFormat:@"loaded %ldx%ld (%@, upgraded=%d)",
                               (long)pw, (long)ph, TPHDFormatBytes(res.fileBytes), upgraded]);
@@ -935,8 +957,9 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
     [self buildChrome];
 
     // If the HD image is already warm in memory cache, show it synchronously on frame 0 with zero flash.
-    TPHDImageResult *memHit = (!self.initialForceReload && self.photo.photoKey.length)
-        ? [[TPHDImageManager shared] cachedMemoryResultForPhotoKey:self.photo.photoKey]
+    NSString *ck = self.photo.cacheKey;
+    TPHDImageResult *memHit = (!self.initialForceReload && ck.length)
+        ? [[TPHDImageManager shared] cachedMemoryResultForPhotoKey:ck]
         : nil;
     if (memHit && memHit.image) {
         _imageView.image = memHit.image;
@@ -1089,6 +1112,9 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
                              px.height / MAX(fit.height * screenScale, 1.0));
     _scrollView.maximumZoomScale = MIN(MAX(nativeZoom * 2.0, 4.0), 10.0);
     [self updateScrollViewInsets];
+    if (resetZoom) {
+        _scrollView.contentOffset = CGPointMake(-_scrollView.contentInset.left, -_scrollView.contentInset.top);
+    }
 }
 
 - (void)updateScrollViewInsets {
@@ -1400,12 +1426,14 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
 }
 
 + (BOOL)applyOverlayImage:(UIImage *)hdImage
+                 hasAlpha:(BOOL)hasAlpha
                  photoKey:(NSString *)photoKey
           toNativeImgView:(UIImageView *)nativeImageView
                  animated:(BOOL)animated {
     if (!hdImage || !photoKey.length || !nativeImageView || !nativeImageView.window) return NO;
-    if (nativeImageView.bounds.size.width < 50 || nativeImageView.bounds.size.height < 50) return NO;
-    if (TPHDImageHasAlpha(hdImage)) return NO;
+    CGFloat bw = nativeImageView.bounds.size.width, bh = nativeImageView.bounds.size.height;
+    if ((bw < 50 && bh < 50) || MIN(bw, bh) < 24) return NO;
+    if (hasAlpha) return NO;
 
     CGSize hdPx = [self pixelSizeOfImage:hdImage];
     if (hdPx.width <= 0 || hdPx.height <= 0) return NO;
@@ -1437,6 +1465,7 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
     overlay.clipsToBounds = nativeImageView.clipsToBounds;
     overlay.layer.contentsRect = nativeImageView.layer.contentsRect;
     overlay.layer.cornerRadius = nativeImageView.layer.cornerRadius;
+    overlay.layer.cornerCurve = nativeImageView.layer.cornerCurve;
     if (overlay.superview != nativeImageView) {
         // Index 0 sits directly above IGImageView's backing image layer and beneath any Threads subviews.
         [nativeImageView insertSubview:overlay atIndex:0];
@@ -1469,6 +1498,7 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
     if (overlay.clipsToBounds != nativeImageView.clipsToBounds) overlay.clipsToBounds = nativeImageView.clipsToBounds;
     if (!CGRectEqualToRect(overlay.layer.contentsRect, nativeImageView.layer.contentsRect)) overlay.layer.contentsRect = nativeImageView.layer.contentsRect;
     if (fabs(overlay.layer.cornerRadius - nativeImageView.layer.cornerRadius) > 0.1) overlay.layer.cornerRadius = nativeImageView.layer.cornerRadius;
+    if (overlay.layer.cornerCurve != nativeImageView.layer.cornerCurve) overlay.layer.cornerCurve = nativeImageView.layer.cornerCurve;
 }
 
 + (void)removeOverlayFromNativeImgView:(UIImageView *)nativeImageView {
@@ -1509,9 +1539,12 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
     pill.layer.borderWidth = 0.5;
     pill.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
 
+    NSString *prefix = (photo && photo.photoCount > 1 && photo.photoIndex > 0)
+        ? [NSString stringWithFormat:@"%ld/%ld · ", (long)photo.photoIndex, (long)photo.photoCount]
+        : @"";
     NSString *tag = result.isUpgraded ? TPL(@"HD") : TPL(@"Original");
-    NSMutableString *text = [NSMutableString stringWithFormat:@"%@ · %ld × %ld",
-                             tag, (long)result.pixelWidth, (long)result.pixelHeight];
+    NSMutableString *text = [NSMutableString stringWithFormat:@"%@%@ · %ld × %ld",
+                             prefix, tag, (long)result.pixelWidth, (long)result.pixelHeight];
     if (result.fileBytes > 0) [text appendFormat:@" · %@", TPHDFormatBytes(result.fileBytes)];
 
     UILabel *l = [UILabel new];
@@ -1520,7 +1553,7 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
         initWithString:text
             attributes:@{ NSFontAttributeName: l.font, NSForegroundColorAttributeName: UIColor.whiteColor }];
     if (result.isUpgraded) {
-        NSRange r = [text rangeOfString:tag];
+        NSRange r = [text rangeOfString:tag options:0 range:NSMakeRange(prefix.length, text.length - prefix.length)];
         if (r.location != NSNotFound) {
             [attr addAttribute:NSForegroundColorAttributeName value:[TPUI accentOnDark] range:r];
             [attr addAttribute:NSFontAttributeName value:[UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightBold] range:r];
@@ -1549,6 +1582,7 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
     } else {
         pill.frame = frame;
     }
+    wrapper.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin;
 
     wrapper.alpha = 0;
     wrapper.transform = CGAffineTransformMakeTranslation(0, 8);
