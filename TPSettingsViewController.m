@@ -2592,6 +2592,20 @@ static UIView *TPChevronAccessory(NSString *value) {
     TPApplyCardBackground(cell);
     if ([row[@"action"] isEqualToString:@"clearCache"]) cell.accessoryView = TPSizePillAccessory(sTPCacheSize ?: @"…");
     if ([row[@"action"] isEqualToString:@"clearHDCache"]) {
+        static BOOL sTPHDMeasuring;
+        if (!sTPHDCacheSize && !sTPHDMeasuring) {
+            sTPHDMeasuring = YES;
+            __weak typeof(self) weak = self;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSString *sz = [NSByteCountFormatter stringFromByteCount:(long long)[TPHDImageManager diskCacheSize]
+                                                              countStyle:NSByteCountFormatterCountStyleFile];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    sTPHDMeasuring = NO;
+                    sTPHDCacheSize = sz;
+                    [weak.tableView reloadData];
+                });
+            });
+        }
         UILabel *l = [UILabel new];
         l.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightSemibold];
         l.textColor = TPAccentIcon();

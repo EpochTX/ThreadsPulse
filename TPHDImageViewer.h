@@ -23,6 +23,7 @@ typedef NS_ENUM(NSInteger, TPHDButtonState) {
 @interface TPHDPhotoDescriptor : NSObject
 @property (nonatomic, copy) NSString *postCode;
 @property (nonatomic, copy) NSString *photoKey;
+@property (nonatomic, copy) NSString *altPhotoKey;
 @property (nonatomic, strong) NSURL *nativeURL;
 @property (nonatomic, strong) UIImage *fallbackImage;
 @property (nonatomic) BOOL singlePhotoPost;
@@ -72,7 +73,8 @@ typedef NS_ENUM(NSInteger, TPHDButtonState) {
 @interface TPHDImageViewerController : UIViewController
 + (void)presentFrom:(UIViewController *)presenter
               photo:(TPHDPhotoDescriptor *)photo
-        forceReload:(BOOL)forceReload;
+        forceReload:(BOOL)forceReload
+           onLoaded:(void (^)(TPHDImageResult *result))onLoaded;
 @end
 
 // Lightbox UI helpers: HD top-bar button and non-destructive Auto-HD overlay.

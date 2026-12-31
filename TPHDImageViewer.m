@@ -15,6 +15,7 @@ static const NSUInteger kTPHDPageCacheMaxEntries = 64;
 static const NSUInteger kTPHDMemoryCacheMaxCount = 8;
 static const NSUInteger kTPHDMemoryCacheMaxCost = 64 * 1024 * 1024; // 64 MB decoded bitmap budget
 static const NSInteger kTPHDMaxDecodeEdge = 6144;                 // prevents Jetsam OOM on huge panoramas
+static const NSUInteger kTPHDMaxImageBytes = 40 * 1024 * 1024;    // 40 MB safety cap per image response
 static const NSTimeInterval kTPHDDiskMaxAge = 14.0 * 24.0 * 3600.0;
 
 static TPHDOriginalsReadBlock sTPHDOriginalsReader;
@@ -726,6 +727,17 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
         ? sTPHDItemsMatcher(@[item], originals, photo.singlePhotoPost, &matched)
         : @[item];
 
+    if (matched == 0 && photo.altPhotoKey.length && ![photo.altPhotoKey isEqualToString:photo.photoKey] && sTPHDItemsMatcher) {
+        NSMutableDictionary *altItem = [item mutableCopy];
+        altItem[@"key"] = photo.altPhotoKey;
+        NSInteger altMatched = 0;
+        NSArray<NSDictionary *> *altUpgraded = sTPHDItemsMatcher(@[altItem], originals, photo.singlePhotoPost, &altMatched);
+        if (altMatched > 0) {
+            upgraded = altUpgraded;
+            matched = altMatched;
+        }
+    }
+
     NSArray<NSURL *> *urls = upgraded.firstObject[@"urls"];
     group.upgradedURLMatched = (matched > 0);
     if (!urls.count) {
@@ -768,8 +780,8 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
                 return;
             }
 
-            if (err || status < 200 || status >= 300 || !data.length) {
-                TPHDDebugLog([NSString stringWithFormat:@"candidate #%lu HTTP %ld %@", (unsigned long)idx, (long)status, err.localizedDescription ?: @""]);
+            if (err || status < 200 || status >= 300 || !data.length || data.length > kTPHDMaxImageBytes) {
+                TPHDDebugLog([NSString stringWithFormat:@"candidate #%lu HTTP %ld %luB %@", (unsigned long)idx, (long)status, (unsigned long)data.length, err.localizedDescription ?: @""]);
                 [s downloadCandidates:urls index:idx + 1 forGroup:group];
                 return;
             }
@@ -801,7 +813,7 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
                 if ([TPPrefs boolForKey:TPKeyHDCacheEnabled]) {
                     NSUInteger cost = (NSUInteger)MAX(1L, pw) * (NSUInteger)MAX(1L, ph) * 4;
                     [s->_memCache setObject:res forKey:group.cacheKey cost:cost];
-                    if (upgraded || nativeArea <= 0) {
+                    if (upgraded) {
                         NSString *diskPath = [TPHDImageManager diskPathForKey:group.cacheKey];
                         dispatch_async(s->_ioQueue, ^{
                             NSString *dir = [TPHDImageManager cacheDirectory];
@@ -828,6 +840,7 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
 @interface TPHDImageViewerController () <UIScrollViewDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) TPHDPhotoDescriptor *photo;
 @property (nonatomic) BOOL initialForceReload;
+@property (nonatomic, copy) void (^onLoaded)(TPHDImageResult *result);
 @end
 
 @implementation TPHDImageViewerController {
@@ -852,7 +865,8 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
 
 + (void)presentFrom:(UIViewController *)presenter
               photo:(TPHDPhotoDescriptor *)photo
-        forceReload:(BOOL)forceReload {
+        forceReload:(BOOL)forceReload
+           onLoaded:(void (^)(TPHDImageResult *result))onLoaded {
     if (!photo) return;
     UIViewController *host = presenter ?: TPTopViewController();
     while (host.presentedViewController && !host.presentedViewController.isBeingDismissed) {
@@ -863,6 +877,7 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
     TPHDImageViewerController *vc = [TPHDImageViewerController new];
     vc.photo = photo;
     vc.initialForceReload = forceReload;
+    vc.onLoaded = onLoaded;
     vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
     vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     vc.modalPresentationCapturesStatusBarAppearance = YES;
@@ -918,8 +933,22 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
     [_scrollView addGestureRecognizer:dismissPan];
 
     [self buildChrome];
-    [self layoutImageForCurrentBoundsResetZoom:YES];
-    [self startLoadingForceReload:self.initialForceReload];
+
+    // If the HD image is already warm in memory cache, show it synchronously on frame 0 with zero flash.
+    TPHDImageResult *memHit = (!self.initialForceReload && self.photo.photoKey.length)
+        ? [[TPHDImageManager shared] cachedMemoryResultForPhotoKey:self.photo.photoKey]
+        : nil;
+    if (memHit && memHit.image) {
+        _imageView.image = memHit.image;
+        _latestResult = memHit;
+        _hasLoadedResult = YES;
+        [self layoutImageForCurrentBoundsResetZoom:YES];
+        [self updateStatusForResult:memHit];
+        if (self.onLoaded) self.onLoaded(memHit);
+    } else {
+        [self layoutImageForCurrentBoundsResetZoom:YES];
+        [self startLoadingForceReload:self.initialForceReload];
+    }
 }
 
 - (UIButton *)viewerCircleButtonWithSymbol:(NSString *)symbol action:(SEL)action accessibility:(NSString *)label {
@@ -1007,6 +1036,7 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
 
     if (!CGSizeEqualToSize(_lastLayoutSize, _scrollView.bounds.size)) {
         _lastLayoutSize = _scrollView.bounds.size;
+        _scrollView.transform = CGAffineTransformIdentity;
         [self layoutImageForCurrentBoundsResetZoom:YES];
     }
     [self layoutStatusPill];
@@ -1193,6 +1223,7 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
                 [s layoutImageForCurrentBoundsResetZoom:YES];
             }
             s->_hasLoadedResult = YES;
+            if (s.onLoaded) s.onLoaded(result);
         }
         [s updateStatusForResult:result];
     }];
@@ -1229,6 +1260,8 @@ static NSString *TPHDFormatBytes(unsigned long long bytes) {
     }
     CGFloat target = MIN(_scrollView.maximumZoomScale, 2.75);
     CGPoint pt = [g locationInView:_imageView];
+    pt.x = MIN(MAX(0, pt.x), _imageView.bounds.size.width);
+    pt.y = MIN(MAX(0, pt.y), _imageView.bounds.size.height);
     CGSize sz = CGSizeMake(_scrollView.bounds.size.width / target, _scrollView.bounds.size.height / target);
     CGRect rect = CGRectMake(pt.x - sz.width / 2, pt.y - sz.height / 2, sz.width, sz.height);
     [_scrollView zoomToRect:rect animated:YES];
@@ -1402,6 +1435,8 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
     overlay.frame = nativeImageView.bounds;
     overlay.contentMode = nativeImageView.contentMode;
     overlay.clipsToBounds = nativeImageView.clipsToBounds;
+    overlay.layer.contentsRect = nativeImageView.layer.contentsRect;
+    overlay.layer.cornerRadius = nativeImageView.layer.cornerRadius;
     if (overlay.superview != nativeImageView) {
         // Index 0 sits directly above IGImageView's backing image layer and beneath any Threads subviews.
         [nativeImageView insertSubview:overlay atIndex:0];
@@ -1432,6 +1467,8 @@ static const void *kTPHDResBadgeKey = &kTPHDResBadgeKey;
     if (!CGRectEqualToRect(overlay.frame, nativeImageView.bounds)) overlay.frame = nativeImageView.bounds;
     if (overlay.contentMode != nativeImageView.contentMode) overlay.contentMode = nativeImageView.contentMode;
     if (overlay.clipsToBounds != nativeImageView.clipsToBounds) overlay.clipsToBounds = nativeImageView.clipsToBounds;
+    if (!CGRectEqualToRect(overlay.layer.contentsRect, nativeImageView.layer.contentsRect)) overlay.layer.contentsRect = nativeImageView.layer.contentsRect;
+    if (fabs(overlay.layer.cornerRadius - nativeImageView.layer.cornerRadius) > 0.1) overlay.layer.cornerRadius = nativeImageView.layer.cornerRadius;
 }
 
 + (void)removeOverlayFromNativeImgView:(UIImageView *)nativeImageView {

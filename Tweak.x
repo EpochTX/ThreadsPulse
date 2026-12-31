@@ -2031,29 +2031,38 @@ static BOOL TPLBChainAnimating(UIView *v) {
 }
 - (void)tick {
     UIView *t = self.target, *hd = self.hdTarget, *s = self.source, *r = self.root;
+    if (!r || !r.window) { [self.link invalidate]; self.link = nil; return; }
     BOOL showDL = (t && !t.hidden && t.window != nil);
     BOOL showHD = (hd && !hd.hidden && hd.window != nil);
     UIView *lead = showDL ? t : (showHD ? hd : nil);
-    if (!lead || !r || !r.window) { [self.link invalidate]; self.link = nil; return; }
 
     // Detect page swipes in carousels even if UICollectionView reuses an already-laid-out cell
-    // without calling layoutSubviews again.
+    // without calling layoutSubviews again, and retry attaching any pending Auto-HD overlay once
+    // IGImageView finishes loading/layout.
     if (self.hostCheckSkip-- <= 0) {
         self.hostCheckSkip = 10;
         UIViewController *vc = self.lightboxVC;
         if (vc) {
+            Class photoCls = objc_getClass("_TtC11BCNLightbox20BCNLightboxPhotoCell");
+            Class cellCls = objc_getClass("_TtC11BCNLightbox15BCNLightboxCell");
             UIView *cur = ((TPWeakBox *)objc_getAssociatedObject(vc, kTPLBHostKey)).object;
             if (!cur || !cur.window || !TPCellIsCentered(cur)) {
-                Class photoCls = objc_getClass("_TtC11BCNLightbox20BCNLightboxPhotoCell");
-                Class cellCls = objc_getClass("_TtC11BCNLightbox15BCNLightboxCell");
                 UIView *centered = TPLBFindCenteredLightboxCell(r, photoCls, cellCls, 0);
                 if (centered && centered != cur) {
                     TPEnsureLightboxButton(centered);
                     if (photoCls && [centered isKindOfClass:photoCls]) TPLBCheckPhotoCellHD(centered);
+                    return;
+                }
+            } else if (photoCls && [cur isKindOfClass:photoCls]) {
+                TPLBCellHDState *st = objc_getAssociatedObject(cur, kTPLBCellHDStateKey);
+                if (st && st.lastResult.image && !st.overlayHostView && [TPPrefs integerForKey:TPKeyHDLoadMode] == 1) {
+                    TPLBCheckPhotoCellHD(cur);
                 }
             }
         }
     }
+
+    if (!lead) return;
 
     // When the top controls hide, Threads may remove (or rebuild) them; look again, and stay hidden
     // while there's nothing to follow.
@@ -2235,10 +2244,12 @@ static TPHDPhotoDescriptor *TPLightboxPhotoDescriptor(UIView *host) {
     if (!nativeURL && !iv.image) return nil;
 
     NSString *key = nativeURL ? TPDedupeKey(nativeURL) : nil;
+    NSString *altKey = (bestOfItem && ivURL) ? TPDedupeKey(ivURL) : nil;
     TPHDPhotoDescriptor *desc = [TPHDPhotoDescriptor new];
     desc.postCode = TPPostCodeForLightbox(host);
     desc.nativeURL = nativeURL;
     desc.photoKey = key;
+    if (altKey.length && ![altKey isEqualToString:key]) desc.altPhotoKey = altKey;
     desc.fallbackImage = iv.image;
     desc.singlePhotoPost = YES;
 
@@ -2317,7 +2328,30 @@ static void TPLBOpenHDViewer(UIView *host, UIViewController *vc, BOOL forceReloa
     if (!host) return;
     TPHDPhotoDescriptor *desc = TPLightboxPhotoDescriptor(host);
     if (!desc) { [TPHUD toast:TPL(@"No image found")]; return; }
-    [TPHDImageViewerController presentFrom:vc photo:desc forceReload:forceReload];
+    __weak UIView *weakHost = host;
+    __weak UIViewController *weakVC = vc;
+    NSString *key = desc.photoKey;
+    [TPHDImageViewerController presentFrom:vc photo:desc forceReload:forceReload onLoaded:^(TPHDImageResult *result) {
+        UIView *h = weakHost;
+        UIViewController *v = weakVC;
+        if (!h || !result.image) return;
+        TPLBCellHDState *st = objc_getAssociatedObject(h, kTPLBCellHDStateKey);
+        if (!st) {
+            st = [TPLBCellHDState new];
+            objc_setAssociatedObject(h, kTPLBCellHDStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (st.photoKey.length && key.length && ![st.photoKey isEqualToString:key]) return;
+        st.photoKey = key;
+        st.lastResult = result;
+        st.buttonState = result.isUpgraded ? TPHDButtonStateReady : TPHDButtonStateIdle;
+        if ([TPPrefs integerForKey:TPKeyHDLoadMode] == 1 && h.window) {
+            UIImageView *iv = TPLargestImageView(h);
+            if (iv && [TPHDLightboxHelper applyOverlayImage:result.image photoKey:key toNativeImgView:iv animated:NO]) {
+                st.overlayHostView = iv;
+            }
+        }
+        if (v) TPLBSyncHDButtonForVC(v, h);
+    }];
 }
 
 static void TPLBShowHDInfo(UIView *host) {
@@ -2506,7 +2540,15 @@ static void TPEnsureLightboxButton(UIView *host) {
     BOOL hasPhoto = isPhoto && (TPLightboxPhotoURL(host) || TPLargestImageView(host));
     BOOL showDL = dlEnabled && (hasPhoto || isVideo);
     BOOL showHD = hdEnabled && hasPhoto;
-    if (!showDL && !showHD) { b.hidden = YES; hd.hidden = YES; return; }
+    if (!showDL && !showHD) {
+        b.hidden = YES;
+        hd.hidden = YES;
+        // Keep the host reference updated so mixed carousels (e.g. photo -> video -> photo when
+        // Download Button is off) still detect returning to a photo page.
+        TPWeakBox *hb = objc_getAssociatedObject(vc, kTPLBHostKey);
+        if (hb) hb.object = host;
+        return;
+    }
 
     // Threads' "✕", and the "⋯" on its row. Video pages have no visible "⋯" (Threads keeps one
     // there at alpha 0): sit in its place and follow the "✕" instead.
@@ -2583,7 +2625,8 @@ static void TPEnsureLightboxButton(UIView *host) {
         }
         b.center = c;
         b.hidden = NO;
-        if (container.subviews.lastObject != b) [container bringSubviewToFront:b];
+        NSUInteger bIdx = [container.subviews indexOfObjectIdenticalTo:b];
+        if (bIdx == NSNotFound || bIdx + 2 < container.subviews.count) [container bringSubviewToFront:b];
     } else if (b) {
         b.hidden = YES;
     }
@@ -2600,7 +2643,8 @@ static void TPEnsureLightboxButton(UIView *host) {
         }
         hd.center = hc;
         hd.hidden = NO;
-        if (container.subviews.lastObject != hd) [container bringSubviewToFront:hd];
+        NSUInteger hdIdx = [container.subviews indexOfObjectIdenticalTo:hd];
+        if (hdIdx == NSNotFound || hdIdx + 2 < container.subviews.count) [container bringSubviewToFront:hd];
         TPLBSyncHDButtonForVC(vc, host);
     } else if (hd) {
         hd.hidden = YES;
